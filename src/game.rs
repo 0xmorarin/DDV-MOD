@@ -360,4 +360,33 @@ mod tests {
             }
         }
     }
+
+    /// 選択中でも選べるのは CanSelectObject 経由のときだけで、レジスタも壊さないことを確かめる。
+    #[test]
+    fn select_object_while_holding_item() {
+        let base = sandbox(0xe51000, 0xe52000);
+        let g = Game::open(std::process::id(), base).unwrap();
+        let c = CHEATS.iter().find(|c| c.id == "free_edit").unwrap();
+        let ps: Vec<_> = c.patches.iter().filter(|p| (0xe51000..0xe52000).contains(&p.rva)).collect();
+        assert_eq!(ps.len(), 2);
+        unsafe {
+            // CanSelectObject: push rdi ; sub rsp,20h ; mov [rsp+30h],rbx ; mov ebx,edx ; nop
+            put(base, 0xe51183, &[0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0x5C, 0x24, 0x30, 0x8B, 0xDA]);
+            put(base, 0xe51147, &[0x48, 0x83, 0xC4, 0x20, 0x5F, 0xC3]);
+            put(base, 0xe5118f, ps[0].old);
+            // CanSelectItem: push rbp ; push rsi ; push rdi ; sub rsp,30h ; cmp edx,5 ; jmp e512ac
+            put(base, 0xe511b0, &[0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x83, 0xFA, 0x05, 0xE9, 0xED, 0, 0, 0]);
+            put(base, 0xe512ac, ps[1].old);
+            put(base, 0xe512b2, &[0xB8, 1, 0, 0, 0, 0x48, 0x83, 0xC4, 0x30, 0x5F, 0x5E, 0x5D, 0xC3]);
+            put(base, 0xe51525, &[0x31, 0xC0, 0x48, 0x83, 0xC4, 0x30, 0x5F, 0x5E, 0x5D, 0xC3]);
+            // 呼び出し側: rbx と rdi が保たれたときだけ戻り値を返す
+            let obj: extern "system" fn(usize, u32) -> u32 = mem::transmute(base.wrapping_add(0xe51183));
+            let item: extern "system" fn(usize, u32) -> u32 = mem::transmute(base.wrapping_add(0xe511b0));
+            for on in [false, true, false] {
+                for p in &ps { assert!(if on { g.enable(p) } else { g.write(p.rva, p.old) }); }
+                assert_eq!((obj(0, 5), obj(0, 6)), (1, on as u32));
+                assert_eq!((item(0, 5), item(0, 6)), (1, 0));
+            }
+        }
+    }
 }

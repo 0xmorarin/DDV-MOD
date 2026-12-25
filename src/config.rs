@@ -5,9 +5,13 @@ use std::{fs, io, path::{Path, PathBuf}};
 pub fn path() -> PathBuf {
     std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default().join("DDV-MOD").join("state.txt")
 }
+/// 保存値がないときにオンにする項目 (Switch 版で常に有効だったもの)
+const DEFAULT_ON: &[&str] = &["grid_keep"];
+
 pub fn load(p: &Path) -> Vec<bool> {
     let s = fs::read_to_string(p).unwrap_or_default();
-    CHEATS.iter().map(|c| s.lines().any(|l| l.trim().split_once('=') == Some((c.id, "1")))).collect()
+    let get = |id| s.lines().filter_map(|l| l.trim().split_once('=')).find(|l| l.0 == id).map(|l| l.1 == "1");
+    CHEATS.iter().map(|c| get(c.id).unwrap_or(DEFAULT_ON.contains(&c.id))).collect()
 }
 pub fn save(p: &Path, on: &[bool]) -> io::Result<()> {
     if let Some(d) = p.parent() { fs::create_dir_all(d)?; }
@@ -20,7 +24,7 @@ pub fn save(p: &Path, on: &[bool]) -> io::Result<()> {
 #[test]
 fn roundtrip() {
     let p = std::env::temp_dir().join(format!("ddv-mod-test-{}", std::process::id())).join("state.txt");
-    assert!(load(&p).iter().all(|x| !x));
+    assert!(load(&p).iter().zip(CHEATS).all(|(&x, c)| x == (c.id == "grid_keep")));
     let v: Vec<bool> = (0..CHEATS.len()).map(|i| i % 2 == 0).collect();
     save(&p, &v).unwrap();
     assert_eq!(load(&p), v);
