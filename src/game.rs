@@ -7,7 +7,7 @@ const ACCESS: u32 = 0x0008 | 0x0010 | 0x0020 | 0x0400 | 0x0010_0000; // VM_OPERA
 /// 確保した領域と、(RVA, コード) ごとの割り当て先
 #[derive(Default)]
 struct Caves { page: usize, used: usize, at: HashMap<(usize, usize), usize> }
-const PAGE: usize = 0x2000;
+const PAGE: usize = 0x4000;
 
 pub struct Game { pub h: H, pub pid: u32, pub base: usize, caves: RefCell<Caves> }
 
@@ -460,6 +460,117 @@ mod tests {
                 (true, obj(&[(0x20, 1)]), profile, slot, step), (true, track(1), 0, slot, step), (true, track(1), obj(&[]), slot, step),
                 (true, track(1), profile, 0, step), (true, track(1), profile, slot, 0), (true, track(1), profile, slot, obj(&[])),
             ] { assert!(run(on, act, p, s, st).is_empty()); }
+        }
+    }
+
+    /// 対象の ID だけを正しい個数で足し、途中のデータが欠けていても落ちないことを確かめる。
+    #[test]
+    fn get_all_adds_only_matching_items() {
+        use std::sync::Mutex;
+        static ITEMS: Mutex<Vec<usize>> = Mutex::new(vec![]); // 配列オブジェクト
+        static ADDED: Mutex<Vec<(usize, u32, i32, usize, usize)>> = Mutex::new(vec![]);
+        static TYPE: Mutex<u32> = Mutex::new(0);
+        extern "system" fn all_by_type(db: usize, t: u32, m: usize) -> usize {
+            assert_eq!((db, m), (0xDB, 0));
+            *TYPE.lock().unwrap() = t;
+            let v = ITEMS.lock().unwrap();
+            if v.is_empty() { 0 } else { v.as_ptr() as usize }
+        }
+        extern "system" fn add(c: usize, id: u32, n: i32, ct: usize, m: usize) -> usize {
+            ADDED.lock().unwrap().push((c, id, n, ct, m));
+            0
+        }
+        // 所持数 = ID の下3桁
+        extern "system" fn amount(player: usize, id: u32, state: usize, m: usize) -> u32 {
+            assert_eq!((player, state, m), (0x9A, 0, 0));
+            id % 1000 + if id % 1000 == 999 { 1 } else { 0 }
+        }
+        let base = sandbox(0xc02000, 0x6ba4000);
+        let g = Game::open(std::process::id(), base).unwrap();
+        let jump = |rva: usize, f: usize| unsafe {
+            let mut b = vec![0x48, 0xB8];
+            b.extend(f.to_le_bytes());
+            b.extend([0xFF, 0xE0]);
+            put(base, rva, &b);
+        };
+        let ret = |rva: usize, v: usize| unsafe {
+            let mut b = vec![0x48, 0xB8];
+            b.extend(v.to_le_bytes());
+            b.push(0xC3);
+            put(base, rva, &b);
+        };
+        jump(0x426af10, all_by_type as *const () as usize);
+        jump(0x5206a30, add as *const () as usize);
+        jump(0x4cd3410, amount as *const () as usize);
+        let (mut client, mut prof) = ([0usize; 0x40], [0usize; 0x10]);
+        prof[0x28 / 8] = 0x9A;
+        client[0xB8 / 8] = prof.as_ptr() as usize;
+        let client_at = std::hint::black_box(&client).as_ptr() as usize;
+        let ids = [
+            10000048, 10000049, 10000050, 10000051, 20499999, 20500000, 20599999, 20600000, 40000000, 40000999, 49999998, 50000000, 59999999,
+            60100000, 70100001, 100000001, 110000000, 120000000, 120099999, 120100000, 120300000, 120400000, 130000001, 140000001, 160000001,
+            170000001, 190000001, 210000001, 2050000000, 2059999999, 2060000000u32,
+        ];
+        let objs: Vec<Box<[usize; 4]>> = ids.iter().map(|&i| Box::new([0, 0, 0, i as usize | 0xABCD << 32])).collect();
+        let mut arr = vec![0, 0, 0, ids.len() + 1, 0]; // +18h = 長さ、+20h から要素 (先頭は null)
+        arr.extend(objs.iter().map(|o| o.as_ptr() as usize));
+        let want: &[(&str, u32, &[u32])] = &[
+            ("get_clothing", 5, &[50000000, 59999999]), ("get_avatar", 7, &[70100001]), ("get_makeup", 14, &[140000001]), ("get_tool", 11, &[110000000]),
+            ("get_furniture", 4, &[40000000, 49999998]), ("get_trimming", 16, &[160000001]), ("get_house", 2, &[20500000, 20599999]),
+            ("get_environment", 6, &[60100000]), ("get_companion", 12, &[120000000, 120099999]), ("get_sidekick", 1, &[10000049, 10000050]),
+            ("get_mount", 12, &[120300000]), ("get_mount_gear", 21, &[210000001]), ("get_skin", 17, &[170000001]), ("get_motif", 10, &[100000001]),
+            ("get_photo", 19, &[190000001]), ("get_recipe", 205, &[2050000000, 2059999999]), ("get_memory", 13, &[130000001]),
+        ];
+        let all: Vec<_> = CHEATS.iter().filter(|c| c.group == crate::cheats::GET_ALL).collect();
+        assert_eq!(all.len(), 17);
+        assert_eq!(all.len(), want.len());
+        unsafe {
+            for p in all.iter().flat_map(|c| c.patches) { put(base, p.rva, p.old); }
+            // push r14 ; sub rsp,20h ; mov r14,rcx ; jmp ; … ; lea rax,[rcx+rdx] ; add rax,r8 ; add rsp,20h ; pop r14 ; ret
+            put(base, 0x6ba2a0d, &[0x41, 0x56, 0x48, 0x83, 0xEC, 0x20, 0x49, 0x89, 0xCE]);
+            put(base, 0x6ba2a1e, &[0x48, 0x8D, 0x04, 0x11, 0x4C, 0x01, 0xC0, 0x48, 0x83, 0xC4, 0x20, 0x41, 0x5E, 0xC3]);
+            let f: extern "system" fn(usize) -> usize = mem::transmute(base.wrapping_add(0x6ba2a0d));
+            let run = |c: usize, db: usize, items: &[usize]| {
+                ret(0xc02d60, c);
+                ret(0x426e1c0, db);
+                *ITEMS.lock().unwrap() = items.to_vec();
+                ADDED.lock().unwrap().clear();
+                assert_eq!(f(0x5151), 0x5151);
+                ADDED.lock().unwrap().clone()
+            };
+            for (c, w) in all.iter().zip(want) {
+                assert_eq!(c.id, w.0);
+                assert!(run(client_at, 0xDB, &arr).is_empty());
+                assert!(g.set(c, true));
+                let n = |id: u32| if c.id == "get_furniture" { 999 - (id % 1000) as i32 } else { 1 };
+                assert_eq!(run(client_at, 0xDB, &arr), w.2.iter().map(|&i| (client_at, i, n(i), 0, 0)).collect::<Vec<_>>(), "{}", c.id);
+                assert_eq!(*TYPE.lock().unwrap(), w.1);
+                assert!(run(0, 0xDB, &arr).is_empty());
+                assert!(run(client_at, 0, &arr).is_empty());
+                assert!(run(client_at, 0xDB, &[]).is_empty());
+                assert!(run(client_at, 0xDB, &[0, 0, 0, 0, 0]).is_empty());
+                assert!(g.set(c, false));
+            }
+            // 思い出: 欠片の数から全部のビットを立てる。データがなければ今回の欠片だけ足す。
+            let m = all.last().unwrap();
+            let p = m.patches.last().unwrap();
+            // push rsi ; push rdi ; sub rsp,28h ; mov edi,ecx ; mov esi,edx ; mov eax,r8d ; jmp 4cdba46
+            put(base, 0x4cdba2b, &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x89, 0xCF, 0x89, 0xD6, 0x44, 0x89, 0xC0, 0xEB, 0x0C]);
+            put(base, 0x4cdba4b, &[0x44, 0x89, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xC3]);
+            let or: extern "system" fn(u32, u32, u32) -> u32 = mem::transmute(base.wrapping_add(0x4cdba2b));
+            assert_eq!(or(7, 4, 1), 5);
+            assert!(g.enable(p));
+            ret(0x426e1c0, 0xDB);
+            for (n, mask) in [(1, 1), (9, 0x1FF), (32, u32::MAX)] {
+                let mut d = [0usize; 0x10];
+                d[0x68 / 8] = n;
+                ret(0x426c3a0, std::hint::black_box(&d).as_ptr() as usize);
+                assert_eq!(or(7, 1, 0), mask);
+            }
+            ret(0x426c3a0, 0);
+            assert_eq!(or(7, 4, 1), 4);
+            ret(0x426e1c0, 0);
+            assert_eq!(or(7, 4, 1), 4);
         }
     }
 }

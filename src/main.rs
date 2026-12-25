@@ -63,7 +63,8 @@ unsafe fn draw(d: H, u: &Ui) {
             Some(i) => (if c.group.is_empty() { "オン" } else { CHEATS[i].label }, 0x90F090),
             None => ("オフ", 0xA0A0A0),
         };
-        text(d, W - 110, y, col, s);
+        // 長い値は左に広げる
+        text(d, W - 110 - 17 * (s.chars().count() as i32 - 5).max(0), y, col, s);
     }
     let y = 62 + ROW * vis as i32;
     text(d, 20, y, 0x80C0FF, u.msg);
@@ -179,6 +180,7 @@ fn run(g: Game) {
                         4 | 6 | 7 => {
                             u.msg = if !change(&g, u, m.w == 6) { "切り替えられませんでした" }
                                 else if config::save(&path, &u.on).is_err() { "設定を保存できませんでした" }
+                                else if rows()[u.sel].clone().any(|i| u.on[i] && CHEATS[i].group == cheats::GET_ALL) { "ワードローブを開くと入手します (元に戻せません)" }
                                 else { "" };
                         }
                         5 => open = false,

@@ -149,6 +149,166 @@ macro_rules! board {
     };
 }
 
+const fn le(v: u32, i: usize) -> u8 { (v >> (8 * i)) as u8 }
+
+/// 「全アイテムを入手」のグループ名。この項目は起動のたびにオフから始める。
+pub const GET_ALL: &str = "全アイテムを入手 (ワードローブを開いた時)";
+
+/// WardrobeMenu.OnFocusIn の RefreshContent 直前 (r14 = this) で、
+/// 種類 $t・ID が $lo 以上 $hi 未満のアイテムすべてに Client.DebugAddItem を呼ぶ。
+macro_rules! get_all {
+    ($id:literal, $label:literal, $t:literal, $lo:literal, $hi:literal $(, $extra:expr)*) => {
+        get_all!(@ $id, $label, Cave(&[
+            B(&[
+                0x48, 0x83, 0xEC, 0x50, // sub rsp,50h
+                0x48, 0x89, 0x74, 0x24, 0x28, // rsi, rdi, rbp, rbx を退避
+                0x48, 0x89, 0x7C, 0x24, 0x30,
+                0x48, 0x89, 0x6C, 0x24, 0x38,
+                0x48, 0x89, 0x5C, 0x24, 0x40,
+                0x31, 0xC9,
+            ]),
+            Call(0xc02d60), // MissionManager.get_MetaClient
+            B(&[
+                0x48, 0x85, 0xC0,
+                0x0F, 0x84, 0x70, 0x00, 0x00, 0x00, // → done
+                0x48, 0x89, 0xC6, // mov rsi,rax (Client)
+                0x31, 0xC9,
+            ]),
+            Call(0x426e1c0), // ItemDatabase.get_Instance
+            B(&[
+                0x48, 0x85, 0xC0,
+                0x0F, 0x84, 0x5D, 0x00, 0x00, 0x00, // → done
+                0x48, 0x89, 0xC1,
+                0xBA, le($t, 0), le($t, 1), le($t, 2), le($t, 3), // mov edx,種類
+                0x45, 0x31, 0xC0,
+            ]),
+            Call(0x426af10), // ItemDatabase.GetAllByType (実体は配列)
+            B(&[
+                0x48, 0x85, 0xC0,
+                0x0F, 0x84, 0x44, 0x00, 0x00, 0x00, // → done
+                0x48, 0x89, 0xC7, // mov rdi,rax
+                0x31, 0xED, // xor ebp,ebp
+                // loop:
+                0x3B, 0x6F, 0x18, // cmp ebp,[rdi+18h]
+                0x7D, 0x3A, // → done
+                0x48, 0x8B, 0x44, 0xEF, 0x20, // mov rax,[rdi+rbp*8+20h]
+                0xFF, 0xC5,
+                0x48, 0x85, 0xC0,
+                0x74, 0xEF, // → loop
+                0x8B, 0x58, 0x18, // mov ebx,[rax+18h] (ID)
+                0x81, 0xFB, le($lo, 0), le($lo, 1), le($lo, 2), le($lo, 3), // cmp ebx,下限
+                0x72, 0xE4, // → loop
+                0x81, 0xFB, le($hi, 0), le($hi, 1), le($hi, 2), le($hi, 3), // cmp ebx,上限
+                0x73, 0xDC, // → loop
+                0x41, 0xB8, 0x01, 0x00, 0x00, 0x00, // mov r8d,1
+                0x48, 0x83, 0x64, 0x24, 0x20, 0x00, // and qword [rsp+20h],0
+                0x45, 0x31, 0xC9,
+                0x89, 0xDA, // mov edx,ebx
+                0x48, 0x89, 0xF1,
+            ]),
+            Call(0x5206a30), // Client.DebugAddItem
+            B(&[
+                0xEB, 0xC1, // → loop
+                // done:
+                0x48, 0x8B, 0x74, 0x24, 0x28, // 復元
+                0x48, 0x8B, 0x7C, 0x24, 0x30,
+                0x48, 0x8B, 0x6C, 0x24, 0x38,
+                0x48, 0x8B, 0x5C, 0x24, 0x40,
+                0x48, 0x83, 0xC4, 0x50,
+                0x45, 0x33, 0xC0, 0x33, 0xD2, 0x49, 0x8B, 0xCE, // 元の命令
+            ]),
+            Jmp(0x6ba2a1e),
+        ]) $(, $extra)*)
+    };
+    // 所持数が 999 になるように足す
+    (fill $id:literal, $label:literal, $t:literal, $lo:literal, $hi:literal) => {
+        get_all!(@ $id, $label, Cave(&[
+            B(&[
+                0x48, 0x83, 0xEC, 0x50, // sub rsp,50h
+                0x48, 0x89, 0x74, 0x24, 0x28, // rsi, rdi, rbp, rbx を退避
+                0x48, 0x89, 0x7C, 0x24, 0x30,
+                0x48, 0x89, 0x6C, 0x24, 0x38,
+                0x48, 0x89, 0x5C, 0x24, 0x40,
+                0x31, 0xC9,
+            ]),
+            Call(0xc02d60), // MissionManager.get_MetaClient
+            B(&[
+                0x48, 0x85, 0xC0,
+                0x0F, 0x84, 0xA8, 0x00, 0x00, 0x00, // → done
+                0x48, 0x89, 0xC6, // mov rsi,rax (Client)
+                0x48, 0x8B, 0x80, 0xB8, 0x00, 0x00, 0x00, // mov rax,[rax+B8h] (Profile)
+                0x48, 0x85, 0xC0,
+                0x0F, 0x84, 0x95, 0x00, 0x00, 0x00, // → done
+                0x48, 0x83, 0x78, 0x28, 0x00, // cmp [rax+28h],0 (ProfilePlayer)
+                0x0F, 0x84, 0x8A, 0x00, 0x00, 0x00, // → done
+                0x31, 0xC9,
+            ]),
+            Call(0x426e1c0), // ItemDatabase.get_Instance
+            B(&[
+                0x48, 0x85, 0xC0,
+                0x0F, 0x84, 0x7A, 0x00, 0x00, 0x00, // → done
+                0x48, 0x89, 0xC1,
+                0xBA, le($t, 0), le($t, 1), le($t, 2), le($t, 3), // mov edx,種類
+                0x45, 0x31, 0xC0,
+            ]),
+            Call(0x426af10), // ItemDatabase.GetAllByType (実体は配列)
+            B(&[
+                0x48, 0x85, 0xC0,
+                0x0F, 0x84, 0x61, 0x00, 0x00, 0x00, // → done
+                0x48, 0x89, 0xC7, // mov rdi,rax
+                0x31, 0xED, // xor ebp,ebp
+                // loop:
+                0x3B, 0x6F, 0x18, // cmp ebp,[rdi+18h]
+                0x7D, 0x57, // → done
+                0x48, 0x8B, 0x44, 0xEF, 0x20, // mov rax,[rdi+rbp*8+20h]
+                0xFF, 0xC5,
+                0x48, 0x85, 0xC0,
+                0x74, 0xEF, // → loop
+                0x8B, 0x58, 0x18, // mov ebx,[rax+18h] (ID)
+                0x81, 0xFB, le($lo, 0), le($lo, 1), le($lo, 2), le($lo, 3), // cmp ebx,下限
+                0x72, 0xE4, // → loop
+                0x81, 0xFB, le($hi, 0), le($hi, 1), le($hi, 2), le($hi, 3), // cmp ebx,上限
+                0x73, 0xDC, // → loop
+                0x48, 0x8B, 0x8E, 0xB8, 0x00, 0x00, 0x00, // mov rcx,[rsi+B8h]
+                0x48, 0x8B, 0x49, 0x28, // mov rcx,[rcx+28h]
+                0x89, 0xDA,
+                0x45, 0x31, 0xC0,
+                0x45, 0x31, 0xC9,
+            ]),
+            Call(0x4cd3410), // ProfilePlayer.GetItemAmount
+            B(&[
+                0x41, 0xB8, 0xE7, 0x03, 0x00, 0x00, // mov r8d,999
+                0x41, 0x29, 0xC0, // sub r8d,eax
+                0x7E, 0xB9, // → loop
+                0x48, 0x83, 0x64, 0x24, 0x20, 0x00, // and qword [rsp+20h],0
+                0x45, 0x31, 0xC9,
+                0x89, 0xDA, // mov edx,ebx
+                0x48, 0x89, 0xF1,
+            ]),
+            Call(0x5206a30), // Client.DebugAddItem
+            B(&[
+                0xEB, 0xA4, // → loop
+                // done:
+                0x48, 0x8B, 0x74, 0x24, 0x28, // 復元
+                0x48, 0x8B, 0x7C, 0x24, 0x30,
+                0x48, 0x8B, 0x6C, 0x24, 0x38,
+                0x48, 0x8B, 0x5C, 0x24, 0x40,
+                0x48, 0x83, 0xC4, 0x50,
+                0x45, 0x33, 0xC0, 0x33, 0xD2, 0x49, 0x8B, 0xCE, // 元の命令
+            ]),
+            Jmp(0x6ba2a1e),
+        ]))
+    };
+    (@ $id:literal, $label:literal, $cave:expr $(, $extra:expr)*) => {
+        Cheat { id: $id, label: $label, hold: Hold::No, group: GET_ALL, patches: &[
+            p(0x6ba2a16, &[0x45, 0x33, 0xC0, 0x33, 0xD2, 0x49, 0x8B, 0xCE], $cave),
+            // DebugAddItem.Response.ApplyThis: 開発用設定の確認
+            p(0x465890f, &[0x0F, 0x84, 0xB5, 0x0C, 0x00, 0x00], NOP6),
+            $($extra,)*
+        ] }
+    };
+}
+
 pub const CHEATS: &[Cheat] = &[
     Cheat {
         id: "energy_no_decrease",
@@ -652,4 +812,42 @@ pub const CHEATS: &[Cheat] = &[
     weather!("weather_curse", "呪い", "Curse"),
     weather!("weather_here_and_there", "HereAndThere", "HereAndThere"),
     weather!("weather_snow_storm", "吹雪", "SnowStorm"),
+    get_all!("get_clothing", "服", 5, 50000000, 60000000),
+    get_all!("get_avatar", "滑空・ポーズ", 7, 70000000, 80000000),
+    get_all!("get_makeup", "メイク", 14, 140000000, 150000000),
+    get_all!("get_tool", "道具・小物", 11, 110000000, 120000000),
+    get_all!(fill "get_furniture", "家具 999個", 4, 40000000, 50000000),
+    get_all!("get_trimming", "壁紙・床", 16, 160000000, 170000000),
+    get_all!("get_house", "家の外観", 2, 20500000, 20600000),
+    get_all!("get_environment", "空の演出", 6, 60000000, 70000000),
+    get_all!("get_companion", "ペット", 12, 120000000, 120100000),
+    get_all!("get_sidekick", "冒険仲間", 1, 10000049, 10000051),
+    get_all!("get_mount", "乗り物", 12, 120300000, 120400000),
+    get_all!("get_mount_gear", "乗り物の装備", 21, 210000000, 220000000),
+    get_all!("get_skin", "スキン", 17, 170000000, 180000000),
+    get_all!("get_motif", "モチーフ", 10, 100000000, 110000000),
+    get_all!("get_photo", "フォトフレーム", 19, 190000000, 200000000),
+    get_all!("get_recipe", "レシピ", 205, 2050000000, 2060000000),
+    get_all!("get_memory", "思い出", 13, 130000000, 140000000,
+        // DebugAddItem.GetItemState: 欠片を消費アイテムに変えない
+        p(0x4655f6e, &[0x0F, 0x84, 0xE2, 0x00, 0x00, 0x00], Bytes(&[0xE9, 0xE3, 0x00, 0x00, 0x00, 0x90])),
+        // ProfilePlayer.AddMemoryShard: 取得済みの欠片でも続け、全部の欠片を一度に埋める
+        p(0x4cdba27, &[0x75, 0x77], NOP2),
+        p(0x4cdba46, &[0x0B, 0xC6, 0x44, 0x8B, 0xC0], Cave(&[
+            B(&[0x31, 0xC9]), //                          xor ecx,ecx
+            Call(0x426e1c0), //                           ItemDatabase.get_Instance
+            B(&[
+                0x48, 0x85, 0xC0, 0x74, 37, //            null → skip
+                0x48, 0x89, 0xC1, 0x89, 0xFA, 0x45, 0x31, 0xC0, // GetItemData(db, edi)
+            ]),
+            Call(0x426c3a0),
+            B(&[
+                0x48, 0x85, 0xC0, 0x74, 19, //            null → skip
+                0xB9, 32, 0, 0, 0, 0x2B, 0x48, 0x68, //   ecx = 32 - [rax+68h] (numberOfShards)
+                0x41, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, //    r8d = FFFFFFFFh >> cl
+                0x41, 0xD3, 0xE8, 0xEB, 3, //             → end
+                0x41, 0x89, 0xF0, //                      skip: 今回の欠片だけ
+            ]),
+            Jmp(0x4cdba4b),
+        ]))),
 ];
