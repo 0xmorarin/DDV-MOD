@@ -11,7 +11,7 @@ use win::*;
 
 const TITLE: &str = "DDV-MOD";
 const W: i32 = 620;
-const ROW: i32 = 34;
+const ROW: i32 = 30;
 const VK_V: i32 = 0x56;
 const KEYS: [(i32, u32); 4] = [(2, 0x26), (3, 0x28), (4, 0x0D), (5, 0x1B)]; // ↑ ↓ Enter Esc
 
@@ -32,7 +32,7 @@ unsafe fn fill(d: H, r: RECT, c: u32) {
 }
 unsafe fn draw(d: H, u: &Ui) {
     fill(d, RECT { l: 0, t: 0, r: W, b: height() }, 0x2A1E1A);
-    let f = CreateFontW(-20, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w("Yu Gothic UI").as_ptr());
+    let f = CreateFontW(-18, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w("Yu Gothic UI").as_ptr());
     let old = SelectObject(d, f);
     SetBkMode(d, 1);
     text(d, 20, 16, 0xFFD9A0, TITLE);
@@ -210,7 +210,11 @@ fn render_menu() {
         let b = CreateDIBSection(d, hdr.as_ptr(), 0, &mut bits, null_mut(), 0);
         assert!(!b.is_null());
         SelectObject(d, b);
-        draw(d, &Ui { sel: 1, on: vec![true, true, false], st: vec![State::On, State::Off, State::Unsupported], msg: "メッセージの表示例" });
+        draw(d, &Ui {
+            sel: 1,
+            on: (0..CHEATS.len()).map(|i| i % 3 == 0).collect(),
+            st: (0..CHEATS.len()).map(|i| if i == 4 { State::Unsupported } else { State::Off }).collect(),
+            msg: "メッセージの表示例" });
         GdiFlush();
         let n = (ww * hh * 4) as usize;
         let px = std::slice::from_raw_parts(bits, n);

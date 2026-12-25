@@ -1,10 +1,29 @@
 //! ゲームのプロセスを探してメモリを読み書きする。
-use crate::{cheats::Cheat, win::*};
-use std::mem;
+use crate::{cheats::{Cheat, New, Op, Patch}, win::*};
+use std::{cell::RefCell, collections::HashMap, mem};
 
 const ACCESS: u32 = 0x0008 | 0x0010 | 0x0020 | 0x0400 | 0x0010_0000; // VM_OPERATION|READ|WRITE|QUERY|SYNCHRONIZE
 
-pub struct Game { pub h: H, pub pid: u32, pub base: usize }
+/// 確保した1ページと、RVA ごとの割り当て先
+#[derive(Default)]
+struct Caves { page: usize, used: usize, at: HashMap<usize, usize> }
+const PAGE: usize = 0x1000;
+
+pub struct Game { pub h: H, pub pid: u32, pub base: usize, caves: RefCell<Caves> }
+
+fn rel32(from: usize, to: usize) -> [u8; 4] { (to.wrapping_sub(from + 4) as i32).to_le_bytes() }
+
+fn assemble(ops: &[Op], base: usize, at: usize) -> Vec<u8> {
+    let mut v = Vec::new();
+    for o in ops {
+        match o {
+            Op::B(b) => v.extend_from_slice(b),
+            Op::Abs(r) => v.extend((base + r).to_le_bytes()),
+            Op::Jmp(r) => { v.push(0xE9); let f = at + v.len(); v.extend(rel32(f, base + r)); }
+        }
+    }
+    v
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum State { Off, On, Unsupported }
@@ -46,17 +65,17 @@ pub fn module_base(pid: u32, name: &str) -> Option<usize> {
 impl Game {
     pub fn open(pid: u32, base: usize) -> Option<Game> {
         let h = unsafe { OpenProcess(ACCESS, 0, pid) };
-        (!h.is_null()).then_some(Game { h, pid, base })
+        (!h.is_null()).then_some(Game { h, pid, base, caves: Default::default() })
     }
     pub fn exited(&self) -> bool { unsafe { WaitForSingleObject(self.h, 0) == 0 } }
 
     fn read(&self, rva: usize, n: usize) -> Option<Vec<u8>> {
         let (mut b, mut got) = (vec![0u8; n], 0);
-        let ok = unsafe { ReadProcessMemory(self.h, (self.base + rva) as _, b.as_mut_ptr() as _, n, &mut got) };
+        let ok = unsafe { ReadProcessMemory(self.h, self.base.wrapping_add(rva) as _, b.as_mut_ptr() as _, n, &mut got) };
         (ok != 0 && got == n).then_some(b)
     }
     fn write(&self, rva: usize, b: &[u8]) -> bool {
-        let a = (self.base + rva) as *mut _;
+        let a = self.base.wrapping_add(rva) as *mut _;
         unsafe {
             let (mut old, mut tmp, mut n) = (0, 0, 0);
             if VirtualProtectEx(self.h, a, b.len(), 0x40, &mut old) == 0 { return false; }
@@ -66,22 +85,67 @@ impl Game {
             ok
         }
     }
+    /// site から rel32 で届く範囲に実行可能ページを確保する。
+    fn alloc_near(&self, site: usize) -> Option<usize> {
+        const STEP: usize = 0x1_0000;
+        let c = site & !(STEP - 1);
+        (1..0x7000).flat_map(|i| [c.checked_sub(i * STEP), c.checked_add(i * STEP)]).flatten().find_map(|a| {
+            let r = unsafe { VirtualAllocEx(self.h, a as _, PAGE, 0x3000, 0x40) } as usize;
+            (r != 0).then_some(r)
+        })
+    }
+    fn cave(&self, p: &Patch, ops: &[Op]) -> Option<usize> {
+        let mut c = self.caves.borrow_mut();
+        if let Some(&a) = c.at.get(&p.rva) { return Some(a); }
+        if c.page == 0 { c.page = self.alloc_near(self.base + p.rva)?; }
+        let at = c.page + c.used;
+        let code = assemble(ops, self.base, at);
+        if c.used + code.len() > PAGE || !self.write(at.wrapping_sub(self.base), &code) { return None; }
+        c.used = (c.used + code.len() + 15) & !15;
+        c.at.insert(p.rva, at);
+        Some(at)
+    }
+    fn is_on(&self, p: &Patch, b: &[u8]) -> bool {
+        match &p.new {
+            New::Bytes(n) => b == *n,
+            // 前回の MOD が残した jmp も、飛び先の中身が同じなら有効とみなす
+            New::Cave(ops) => {
+                if b[0] != 0xE9 || b[5..].iter().any(|&x| x != 0x90) { return false; }
+                let rel = i32::from_le_bytes(b[1..5].try_into().unwrap()) as isize as usize;
+                let at = (self.base + p.rva + 5).wrapping_add(rel);
+                let code = assemble(ops, self.base, at);
+                self.read(at.wrapping_sub(self.base), code.len()) == Some(code)
+            }
+        }
+    }
     pub fn state(&self, c: &Cheat) -> State {
         let mut on = 0;
         for p in c.patches {
             match self.read(p.rva, p.old.len()) {
-                Some(b) if b == p.new => on += 1,
                 Some(b) if b == p.old => {}
+                Some(b) if self.is_on(p, &b) => on += 1,
                 _ => return State::Unsupported,
             }
         }
         if on == c.patches.len() { State::On } else { State::Off }
     }
+    fn enable(&self, p: &Patch) -> bool {
+        match &p.new {
+            New::Bytes(n) => self.write(p.rva, n),
+            New::Cave(ops) => {
+                let Some(at) = self.cave(p, ops) else { return false };
+                let mut b = vec![0x90; p.old.len()];
+                b[0] = 0xE9;
+                b[1..5].copy_from_slice(&rel32(self.base + p.rva + 1, at));
+                self.write(p.rva, &b)
+            }
+        }
+    }
     /// 全箇所が既知の状態のときだけ書き込む。途中で失敗したら元に戻す。
     pub fn set(&self, c: &Cheat, on: bool) -> bool {
         if self.state(c) == State::Unsupported { return false; }
         for p in c.patches {
-            if !self.write(p.rva, if on { p.new } else { p.old }) {
+            if !(if on { self.enable(p) } else { self.write(p.rva, p.old) }) {
                 if on { for q in c.patches { self.write(q.rva, q.old); } }
                 return false;
             }
@@ -107,7 +171,10 @@ mod tests {
             assert_eq!(g.state(c), State::Off);
             assert!(g.set(c, true));
             assert_eq!(g.state(c), State::On);
-            for p in c.patches { assert_eq!(unsafe { std::ptr::read_volatile(&buf[p.rva - lo]) }, p.new[0]); }
+            for p in c.patches { assert_ne!(&buf[p.rva - lo..][..p.old.len()], p.old); }
+            // 別の MOD プロセスとして接続し直しても「オン」と判定できる
+            let g = Game::open(std::process::id(), (buf.as_mut_ptr() as usize).wrapping_sub(lo)).unwrap();
+            assert_eq!(g.state(c), State::On);
             assert!(g.set(c, false));
             assert_eq!(buf, orig);
             buf[c.patches[0].rva - lo] = 0x77;
@@ -131,7 +198,7 @@ mod tests {
         let pe = u32_(0x3c);
         let sec = pe + 24 + u16_(pe + 20);
         for p in CHEATS.iter().flat_map(|c| c.patches) {
-            assert_eq!(p.old.len(), p.new.len());
+            match &p.new { New::Bytes(n) => assert_eq!(p.old.len(), n.len()), New::Cave(_) => assert!(p.old.len() >= 5) }
             let s = (0..u16_(pe + 6)).map(|i| sec + 40 * i).find(|&s| (u32_(s + 12)..u32_(s + 12) + u32_(s + 16)).contains(&p.rva)).unwrap();
             f.seek(SeekFrom::Start((p.rva - u32_(s + 12) + u32_(s + 20)) as u64)).unwrap();
             let mut b = vec![0; p.old.len()];
@@ -146,5 +213,67 @@ mod tests {
         assert!(find_pid(exe.file_name().unwrap().to_str().unwrap()).is_some());
         assert!(module_base(std::process::id(), "kernel32.dll").is_some());
         assert!(find_pid("no-such-process.exe").is_none());
+    }
+
+    /// 書き換え後の通貨コードを実際に実行し、ムーンストーンに影響しないことを確かめる。
+    #[test]
+    fn moonstones_are_untouched() {
+        use crate::cheats::{CURRENCY_TYPEINFO, SET_CURRENCIES_RET};
+        const LO: usize = 0x4c00000;
+        let size = CURRENCY_TYPEINFO + 0x1000 - LO;
+        unsafe {
+            let mem_ = VirtualAllocEx(-1isize as H, std::ptr::null_mut(), size, 0x3000, 0x40) as usize;
+            assert_ne!(mem_, 0);
+            let base = mem_.wrapping_sub(LO);
+            let put = |rva: usize, b: &[u8]| std::ptr::copy_nonoverlapping(b.as_ptr(), base.wrapping_add(rva) as *mut u8, b.len());
+            let g = Game::open(std::process::id(), base).unwrap();
+            let cheat = |id: &str| CHEATS.iter().find(|c| c.id == id).unwrap();
+            let (spend, add) = (cheat("currency_no_decrease"), cheat("currency_max"));
+
+            // 本来の SpendCurrency の代わり: 0x77 を返す
+            put(0x4ce31b0, spend.patches[0].old);
+            put(0x4ce31b5, &[0xB8, 0x77, 0, 0, 0, 0xC3]);
+            // AddCurrency の該当部分: (通貨, 加算量, 残高) → 新しい残高
+            let pre = [0x53u8, 0x57, 0x89, 0xCB, 0x89, 0xD7, 0x44, 0x89, 0xC0, 0x4C, 0x63, 0xC7, 0x4C, 0x63, 0xC8, 0x4D, 0x01, 0xC8, 0x49, 0x81, 0xF8, 0xFF, 0xFF, 0xFF, 0x7F];
+            let entry = 0x4ce2c25 - pre.len();
+            put(entry, &pre);
+            put(0x4ce2c25, add.patches[0].old);
+            put(0x4ce2c2c, &[0x44, 0x8B, 0xC7, 0x2B, 0xF8]);
+            put(0x4ce2c31, &[0x44, 0x89, 0xC0, 0x5F, 0x5B, 0xC3]);
+
+            let ids: Vec<i32> = (0..12).map(|i| 1000 + i).collect(); // [1]=スターコイン [2]=ムーンストーン
+            let mut class = vec![0u8; 0x100];
+            class[0xB8..0xC0].copy_from_slice(&(ids.as_ptr() as usize).to_le_bytes());
+            let slot = base.wrapping_add(CURRENCY_TYPEINFO) as *mut usize;
+            let sp: extern "system" fn(usize, i32, i32, usize) -> i32 = mem::transmute(base.wrapping_add(0x4ce31b0));
+            // 第5引数の位置が、本物の AddCurrency での戻り先 [rsp+38h] に当たる
+            let ad5: extern "system" fn(i32, i32, i32, usize, usize) -> i32 = mem::transmute(base.wrapping_add(entry));
+            let ad = |id, n, have| ad5(id, n, have, 0, 0);
+            const MAX: i32 = i32::MAX;
+
+            assert_eq!((sp(0, 1001, 5, 0), ad(1001, 5, 10)), (0x77, 15));
+            assert!(g.set(spend, true) && g.set(add, true));
+
+            // 型情報が未初期化の間は本来の処理
+            for v in [0usize, 0x6000_0001, class.as_ptr() as usize] {
+                slot.write_volatile(v);
+                assert_eq!((sp(0, 1001, 5, 0), ad(1001, 5, 10)), (0x77, 15));
+            }
+            class[0xE4] = 1;
+            slot.write_volatile(class.as_ptr() as usize);
+            for (i, &id) in ids.iter().enumerate() {
+                let native = i == 0 || i == 2;
+                assert_eq!(sp(0, id, 5, 0), if native { 0x77 } else { 0 }, "spend {i}");
+                assert_eq!(ad(id, 5, 10), if native { 15 } else { MAX }, "add {i}");
+            }
+            // 残高の同期では最大にしない
+            for &id in &ids { assert_eq!(ad5(id, 5, 10, 0, base.wrapping_add(SET_CURRENCIES_RET)), 15); }
+            // ストア別など未知の通貨、本来の上限処理
+            assert_eq!((sp(0, 9999, 5, 0), ad(9999, 5, 10)), (0x77, 15));
+            assert_eq!(ad(1002, 5, MAX - 1), MAX);
+
+            assert!(g.set(spend, false) && g.set(add, false));
+            assert_eq!((sp(0, 1001, 5, 0), ad(1001, 5, 10)), (0x77, 15));
+        }
     }
 }

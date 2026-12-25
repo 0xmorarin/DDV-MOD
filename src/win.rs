@@ -28,6 +28,7 @@ pub type H = *mut c_void;
     pub fn WaitForSingleObject(h: H, ms: u32) -> u32;
     pub fn ReadProcessMemory(h: H, a: *const c_void, b: *mut c_void, n: usize, r: *mut usize) -> i32;
     pub fn WriteProcessMemory(h: H, a: *mut c_void, b: *const c_void, n: usize, r: *mut usize) -> i32;
+    pub fn VirtualAllocEx(h: H, a: *mut c_void, n: usize, t: u32, p: u32) -> H;
     pub fn VirtualProtectEx(h: H, a: *mut c_void, n: usize, p: u32, o: *mut u32) -> i32;
     pub fn FlushInstructionCache(h: H, a: *const c_void, n: usize) -> i32;
     pub fn CreateToolhelp32Snapshot(f: u32, pid: u32) -> H;

@@ -1,10 +1,26 @@
 //! DDV 1.26.10 (Steam) のパッチ定義。RVA は GameAssembly.dll 基準。
 //! `old` が一致しない場合は適用しない(ゲーム更新時の誤書き込み防止)。
 
+pub enum Op {
+    B(&'static [u8]),
+    /// base + RVA を imm64 として埋め込む
+    Abs(usize),
+    /// base + RVA への jmp rel32
+    Jmp(usize),
+}
+use Op::*;
+
+pub enum New {
+    Bytes(&'static [u8]),
+    /// 確保した領域のコードへ jmp する(余りは nop)
+    Cave(&'static [Op]),
+}
+use New::*;
+
 pub struct Patch {
     pub rva: usize,
     pub old: &'static [u8],
-    pub new: &'static [u8],
+    pub new: New,
 }
 
 pub struct Cheat {
@@ -15,15 +31,87 @@ pub struct Cheat {
     pub patches: &'static [Patch],
 }
 
-const RET_TRUE: &[u8] = &[0xB8, 1, 0, 0, 0, 0xC3]; // mov eax,1 ; ret
+const RET: New = Bytes(&[0xC3]);
+const RET_TRUE: New = Bytes(&[0xB8, 1, 0, 0, 0, 0xC3]); // mov eax,1 ; ret
+const NOP2: New = Bytes(&[0x90, 0x90]);
+const NOP3: New = Bytes(&[0x90, 0x90, 0x90]);
+const NOP5: New = Bytes(&[0x0F, 0x1F, 0x44, 0, 0]);
+const NOP6: New = Bytes(&[0x66, 0x0F, 0x1F, 0x44, 0, 0]);
+const EAX_0: New = Bytes(&[0x31, 0xC0, 0x0F, 0x1F, 0]); // call → xor eax,eax
+const EAX_1: New = Bytes(&[0xB8, 1, 0, 0, 0]); // call → mov eax,1
+
+const fn p(rva: usize, old: &'static [u8], new: New) -> Patch { Patch { rva, old, new } }
+
+/// Definitions.Items.CurrencyItem の TypeInfo
+pub const CURRENCY_TYPEINFO: usize = 0x99AC9D8;
+/// SetNewCurrenciesAmount 内の AddCurrency 呼び出しの戻り先
+pub const SET_CURRENCIES_RET: usize = 0x4ce2ff1;
+
+/// 通貨の種類を CurrencyItem の静的フィールドと比べる共通部分。
+/// 既知のゲーム内通貨なら apply へ、ムーンストーン(+8)・未知の通貨・未初期化なら続く native へ。
+macro_rules! guard {
+    ($modrm:literal, $apply:literal) => {
+        B(&[
+            0x4D, 0x8B, 0x12, //                         mov r10,[r10]
+            0x4D, 0x85, 0xD2, 0x74, 97, //               test r10,r10 ; je native
+            0x41, 0xF6, 0xC2, 0x01, 0x75, 91, //         test r10b,1 ; jne native
+            0x41, 0x83, 0xBA, 0xE4, 0, 0, 0, 0, 0x74, 81, // cmp dword [r10+E4h],0 ; je native
+            0x4D, 0x8B, 0x92, 0xB8, 0, 0, 0, //          mov r10,[r10+B8h]
+            0x41, 0x3B, $modrm, 0x08, 0x74, 68, //       HardCurrencyItem → native
+            0x41, 0x3B, $modrm, 0x04, 0x74, $apply + 62, // SoftCurrencyItem
+            0x41, 0x3B, $modrm, 0x0C, 0x74, $apply + 56, // SocialCurrencyItem
+            0x41, 0x3B, $modrm, 0x10, 0x74, $apply + 50, // TicketCurrencyItem
+            0x41, 0x3B, $modrm, 0x14, 0x74, $apply + 44, // PixelDustCurrencyItem
+            0x41, 0x3B, $modrm, 0x18, 0x74, $apply + 38, // DreamDustCurrencyItem
+            0x41, 0x3B, $modrm, 0x1C, 0x74, $apply + 32, // WishTokenCurrencyItem
+            0x41, 0x3B, $modrm, 0x20, 0x74, $apply + 26, // DustCurrencyItem
+            0x41, 0x3B, $modrm, 0x24, 0x74, $apply + 20, // MistCurrencyItem
+            0x41, 0x3B, $modrm, 0x28, 0x74, $apply + 14, // DaisyCoinItem
+            0x41, 0x3B, $modrm, 0x2C, 0x74, $apply + 8, //  StoryBookMagicItem
+            0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, //          nop
+        ])
+    };
+}
 
 pub const CHEATS: &[Cheat] = &[
     Cheat {
         id: "energy_no_decrease",
         label: "エネルギーが減らない",
         hold: false,
-        // Meta.ProfilePlayer.SpendMana: sub [rbx+68h],edi → nop
-        patches: &[Patch { rva: 0x4ce523c, old: &[0x29, 0x7B, 0x68], new: &[0x90, 0x90, 0x90] }],
+        // Meta.ProfilePlayer.SpendMana: sub [rbx+68h],edi
+        patches: &[p(0x4ce523c, &[0x29, 0x7B, 0x68], NOP3)],
+    },
+    Cheat {
+        id: "currency_no_decrease",
+        label: "通貨が減らない (ムーンストーンは対象外)",
+        hold: false,
+        // Meta.ProfilePlayer.SpendCurrency の入口。edx = 通貨
+        patches: &[p(0x4ce31b0, &[0x48, 0x89, 0x5C, 0x24, 0x20], Cave(&[
+            B(&[0x49, 0xBA]), Abs(CURRENCY_TYPEINFO), // mov r10,imm64
+            guard!(0x52, 10),
+            // native
+            B(&[0x48, 0x89, 0x5C, 0x24, 0x20]), Jmp(0x4ce31b5),
+            // apply: xor eax,eax ; ret
+            B(&[0x31, 0xC0, 0xC3]),
+        ]))],
+    },
+    Cheat {
+        id: "currency_max",
+        label: "通貨の獲得時に最大にする (ムーンストーンは対象外)",
+        hold: false,
+        // Meta.ProfilePlayer.AddCurrency の上限処理。ebx = 通貨
+        patches: &[p(0x4ce2c25, &[0x7E, 0x0A, 0xBF, 0xFF, 0xFF, 0xFF, 0x7F], Cave(&[
+            B(&[0x0F, 0x8F, 137, 0, 0, 0]), // jg apply (本来の上限処理)
+            // SetNewCurrenciesAmount (残高の同期) からの呼び出しは native
+            B(&[0x49, 0xBB]), Abs(SET_CURRENCIES_RET), // mov r11,imm64
+            B(&[0x4C, 0x39, 0x5C, 0x24, 0x38, 0x74, 115]), // cmp [rsp+38h],r11 ; je native
+            B(&[0x49, 0xBA]), Abs(CURRENCY_TYPEINFO),
+            guard!(0x5A, 5),
+            // native
+            Jmp(0x4ce2c31),
+            // apply: mov edi,7FFFFFFFh
+            B(&[0xBF, 0xFF, 0xFF, 0xFF, 0x7F]), Jmp(0x4ce2c2c),
+        ]))],
     },
     Cheat {
         id: "no_consume_items",
@@ -31,18 +119,188 @@ pub const CHEATS: &[Cheat] = &[
         hold: true,
         // Meta.ContainerInventory.RemoveItem (2種)
         patches: &[
-            Patch { rva: 0x4337280, old: &[0x4C, 0x89, 0x4C, 0x24, 0x20, 0x48], new: RET_TRUE },
-            Patch { rva: 0x4337710, old: &[0x48, 0x89, 0x5C, 0x24, 0x18, 0x4C], new: RET_TRUE },
+            p(0x4337280, &[0x4C, 0x89, 0x4C, 0x24, 0x20, 0x48], RET_TRUE),
+            p(0x4337710, &[0x48, 0x89, 0x5C, 0x24, 0x18, 0x4C], RET_TRUE),
+        ],
+    },
+    Cheat {
+        id: "free_craft",
+        label: "素材なしでクラフト",
+        hold: false,
+        patches: &[
+            // CraftWithRecipe.TryConsumeIngredients: GetMissingIngredientCount → 0
+            p(0x4790e6f, &[0xE8, 0x9C, 0xFC, 0xFF, 0xFF], EAX_0),
+            // CraftWithRecipe.Response.ApplyThis: RemoveItemEx → true
+            p(0x4794193, &[0xE8, 0x58, 0x12, 0x54, 0], EAX_1),
         ],
     },
     Cheat {
         id: "cook_keep_items",
         label: "料理の材料が減らない",
         hold: false,
-        // Meta.CookWithIngredients...RemoveIngredients / RemoveItemFromInventories
+        // CookWithIngredients...RemoveIngredients / RemoveItemFromInventories
+        patches: &[p(0x476d340, &[0x48], RET), p(0x476d560, &[0x40], RET)],
+    },
+    Cheat {
+        id: "always_critical",
+        label: "大成功が必ず発生",
+        hold: false,
         patches: &[
-            Patch { rva: 0x476d340, old: &[0x48], new: &[0xC3] },
-            Patch { rva: 0x476d560, old: &[0x40], new: &[0xC3] },
+            // CriticalSuccess.ShouldTriggerCriticalSuccess: jne → jmp
+            p(0x4bf36af, &[0x0F, 0x85, 8, 1, 0, 0], Bytes(&[0xE9, 9, 1, 0, 0, 0x90])),
+            // CriticalSuccess.IsInCooldown: jne → jmp
+            p(0x4bf321f, &[0x75, 0x7A], Bytes(&[0xEB, 0x7A])),
+        ],
+    },
+    Cheat {
+        id: "always_bonus",
+        label: "作業のボーナス報酬が必ず発生",
+        hold: false,
+        // ActivityBonusReward.TryToSpawnBonusReward: jl → jmp
+        patches: &[p(0x4be3c1a, &[0x7C, 0x0B], Bytes(&[0xEB, 0x0B]))],
+    },
+    Cheat {
+        id: "easy_gardening",
+        label: "植えた作物がすぐ育つ",
+        hold: false,
+        // PlantSeed.Response.ApplyThis: DateTime + 成長時間 → DateTime (mov rax,rcx)
+        patches: &[p(0x4736084, &[0xE8, 0x27, 0xB2, 0xD2, 0], Bytes(&[0x48, 0x89, 0xC8, 0x66, 0x90]))],
+    },
+    Cheat {
+        id: "inf_harvest",
+        label: "作物を何度でも収穫",
+        hold: false,
+        // HarvestGardeningSlot.Response.ApplyThis: UpdateProduction / UpdateGardeningSlotState
+        patches: &[
+            p(0x473c763, &[0xE8, 0xA8, 8, 0, 0], NOP5),
+            p(0x473c974, &[0xE8, 0x47, 0x0A, 0, 0], NOP5),
+        ],
+    },
+    Cheat {
+        id: "inf_mining",
+        label: "岩を何度でも採掘",
+        hold: false,
+        // HitMiningRock: 採掘時刻を null のままにする
+        patches: &[p(0x477754d, &[0xE8, 0x2E, 0x19, 0xFD, 0xFE], EAX_0)],
+    },
+    Cheat {
+        id: "easy_critter",
+        label: "動物とすぐ仲良くなれる",
+        hold: false,
+        patches: &[
+            // FeedCritter.Response.ApplyThis: GetItemQuantity → 1
+            p(0x47a6803, &[0xE8, 0x48, 0x1B, 0x53, 0xFF], EAX_1),
+            // 必要回数の判定 jl を無効化
+            p(0x47a6b41, &[0x7C, 0x6D], NOP2),
+        ],
+    },
+    Cheat {
+        id: "friendship_max",
+        label: "住民の親密度を最大に (増加時)",
+        hold: false,
+        // Character.AddFriendship: mov ebx,1E366h ; mov [rsp+90h],rsi
+        patches: &[p(
+            0x4b8e0a2,
+            &[0x8B, 0x5F, 0x24, 0x48, 0x89, 0xB4, 0x24, 0x90, 0, 0, 0, 0x41, 0x03, 0xDF],
+            Bytes(&[0xBB, 0x66, 0xE3, 1, 0, 0x48, 0x89, 0xB4, 0x24, 0x90, 0, 0, 0, 0x90]),
+        )],
+    },
+    Cheat {
+        id: "pet_max",
+        label: "ペットの親密度を最大に (増加時)",
+        hold: false,
+        // Pet.AddFriendshipXp: 加算量を最大までの残りにする
+        patches: &[p(0x4be04da, &[0x0F, 0x4E, 0xF5], NOP3)],
+    },
+    Cheat {
+        id: "mount_max",
+        label: "乗り物の絆を最大に (増加時)",
+        hold: false,
+        // Mount.AddBondingPoints: mov r9d,1E366h ; mov [rsi+28h],r9d
+        patches: &[p(0x4d188ae, &[0x46, 0x8D, 0x0C, 0x3F, 0x44, 0x89, 0x4E, 0x28], Cave(&[
+            B(&[0x41, 0xB9, 0x66, 0xE3, 1, 0, 0x44, 0x89, 0x4E, 0x28]), Jmp(0x4d188b6),
+        ]))],
+    },
+    Cheat {
+        id: "xp_max",
+        label: "プレイヤー経験値を最大に (増加時)",
+        hold: false,
+        // ProfilePlayer.AddPlayerXp: mov dword [r15+24h],0FFE80h
+        patches: &[p(0x4cd2e48, &[0x44, 0x89, 0xAC, 0x24, 8, 1, 0, 0, 0x41, 0x01, 0x77, 0x24], Cave(&[
+            B(&[0x44, 0x89, 0xAC, 0x24, 8, 1, 0, 0, 0x41, 0xC7, 0x47, 0x24, 0x80, 0xFE, 0x0F, 0]), Jmp(0x4cd2e54),
+        ]))],
+    },
+    Cheat {
+        id: "easy_duties",
+        label: "デューティをすぐ達成",
+        hold: false,
+        patches: &[
+            // DutySlot.CheckForCompletion
+            p(0x453378f, &[0x0F, 0x84, 0xFE, 0, 0, 0], NOP6),
+            // StarPathEventDutyViewModel.get_IsClaimable: sete al → mov al,1
+            p(0x6ea0591, &[0x0F, 0x94, 0xC0], Bytes(&[0xB0, 1, 0x90])),
+            // StarPathEventWeeklyDutyViewModel.get_IsClaimable: sete → setbe
+            p(0x6eba8d7, &[0x0F, 0x94, 0xC0], Bytes(&[0x0F, 0x96, 0xC0])),
+            // CollectBattlePassTasksCurrency: TryUpdateClaimedState
+            p(0x501b121, &[0x0F, 0x85, 0x89, 0, 0, 0], NOP6),
+            // CollectStarPathFtueDutyCurrency.Response.ApplyThis
+            p(0x494dd1d, &[0x75, 0x7D], NOP2),
+        ],
+    },
+    Cheat {
+        id: "claim_achievements",
+        label: "実績の報酬をすべて受け取れる",
+        hold: false,
+        patches: &[
+            // AchievementData.GetRewardsToClaim: jg → jmp
+            p(0x4522ad7, &[0x7F, 0x08], Bytes(&[0xEB, 0x08])),
+            // 同 b__151_0: 進捗が足りなければ [rdi+64h] と [rdi+80h] を必要数にして続行
+            p(
+                0x45267fd,
+                &[0x32, 0xC0, 0x48, 0x8B, 0x5C, 0x24, 0x30, 0x48, 0x83, 0xC4, 0x20, 0x5F, 0xC3],
+                Bytes(&[0x89, 0x47, 0x64, 0x89, 0x87, 0x80, 0, 0, 0, 0x90, 0x90, 0x90, 0x90]),
+            ),
+        ],
+    },
+    Cheat {
+        id: "show_all_recipes",
+        label: "クラフトのレシピをすべて表示",
+        hold: false,
+        // ProfilePlayer.GetAvailableCraftingRecipesInfo: IsAvailable の判定
+        patches: &[p(0x4cd9beb, &[0x0F, 0x84, 0xBF, 0xFE, 0xFF, 0xFF], NOP6)],
+    },
+    Cheat {
+        id: "easy_fishing",
+        label: "釣りがすぐ成功する",
+        hold: false,
+        // FishingMiniGame.OnMinigameEnterTriggerZone:
+        // [rdi+C8h] の FireOnFinishedSuccess() と FireOnMinigameFinished(0) を呼んで戻る
+        patches: &[p(
+            0x14ce95e,
+            &[0x48, 0x8B, 0x89, 0xD0, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC9, 0x0F, 0x84, 0x39, 0x01, 0x00, 0x00, 0x8B, 0x50, 0x20, 0x45, 0x33, 0xC0, 0xE8, 0xE7, 0x7B, 0x00, 0x00, 0x48, 0x8B, 0x9F, 0xD8, 0x00, 0x00, 0x00, 0x48, 0x85],
+            Bytes(&[0x48, 0x8B, 0x8F, 0xC8, 0x00, 0x00, 0x00, 0x31, 0xD2, 0xE8, 0x04, 0x6B, 0x00, 0x00, 0x48, 0x8B, 0x8F, 0xC8, 0x00, 0x00, 0x00, 0x31, 0xD2, 0x45, 0x31, 0xC0, 0xE8, 0xA3, 0x69, 0x00, 0x00, 0xE9, 0x15, 0x01, 0x00, 0x00]),
+        )],
+    },
+    Cheat {
+        id: "fix_mission_rewards",
+        label: "受け取れないミッション報酬を受け取る",
+        hold: false,
+        // Profile.InternalTryToAddItems: CanAddItem の判定
+        patches: &[p(0x4d623d7, &[0x0F, 0x84, 0xF1, 0x01, 0x00, 0x00], NOP6)],
+    },
+    Cheat {
+        id: "sell_to_trash",
+        label: "売却箱をゴミ箱にする (何でも捨てられる・収入なし)",
+        hold: false,
+        patches: &[
+            // ShopSellItems.CannotSell → false
+            p(0x48279d0, &[0x48, 0x89, 0x5C], Bytes(&[0x31, 0xC0, 0xC3])),
+            // Request.ValidateThis: 売値がなくても通す
+            p(0x4829514, &[0x0F, 0x85, 0xB6, 0xFE, 0xFF, 0xFF], Bytes(&[0xE9, 0xB7, 0xFE, 0xFF, 0xFF, 0x90])),
+            // Response.ApplyThis: 同上
+            p(0x482ade5, &[0x0F, 0x84, 0x6F, 0x03, 0x00, 0x00], NOP6),
+            // Response.ApplyThis: AddCurrency → 0
+            p(0x482b5c3, &[0xE8, 0xA8, 0x74, 0x4B, 0x00], EAX_0),
         ],
     },
 ];
