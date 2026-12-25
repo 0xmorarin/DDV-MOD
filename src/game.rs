@@ -4,10 +4,10 @@ use std::{cell::RefCell, collections::HashMap, mem};
 
 const ACCESS: u32 = 0x0008 | 0x0010 | 0x0020 | 0x0400 | 0x0010_0000; // VM_OPERATION|READ|WRITE|QUERY|SYNCHRONIZE
 
-/// 確保した1ページと、RVA ごとの割り当て先
+/// 確保した領域と、(RVA, コード) ごとの割り当て先
 #[derive(Default)]
-struct Caves { page: usize, used: usize, at: HashMap<usize, usize> }
-const PAGE: usize = 0x1000;
+struct Caves { page: usize, used: usize, at: HashMap<(usize, usize), usize> }
+const PAGE: usize = 0x2000;
 
 pub struct Game { pub h: H, pub pid: u32, pub base: usize, caves: RefCell<Caves> }
 
@@ -19,7 +19,7 @@ fn assemble(ops: &[Op], base: usize, at: usize) -> Vec<u8> {
         match o {
             Op::B(b) => v.extend_from_slice(b),
             Op::Abs(r) => v.extend((base + r).to_le_bytes()),
-            Op::Jmp(r) => { v.push(0xE9); let f = at + v.len(); v.extend(rel32(f, base + r)); }
+            Op::Jmp(r) | Op::Call(r) => { v.push(if matches!(o, Op::Jmp(_)) { 0xE9 } else { 0xE8 }); let f = at + v.len(); v.extend(rel32(f, base + r)); }
         }
     }
     v
@@ -96,13 +96,14 @@ impl Game {
     }
     fn cave(&self, p: &Patch, ops: &[Op]) -> Option<usize> {
         let mut c = self.caves.borrow_mut();
-        if let Some(&a) = c.at.get(&p.rva) { return Some(a); }
+        let key = (p.rva, ops.as_ptr() as usize);
+        if let Some(&a) = c.at.get(&key) { return Some(a); }
         if c.page == 0 { c.page = self.alloc_near(self.base + p.rva)?; }
         let at = c.page + c.used;
         let code = assemble(ops, self.base, at);
         if c.used + code.len() > PAGE || !self.write(at.wrapping_sub(self.base), &code) { return None; }
         c.used = (c.used + code.len() + 15) & !15;
-        c.at.insert(p.rva, at);
+        c.at.insert(key, at);
         Some(at)
     }
     fn is_on(&self, p: &Patch, b: &[u8]) -> bool {
@@ -122,8 +123,9 @@ impl Game {
         let mut on = 0;
         for p in c.patches {
             match self.read(p.rva, p.old.len()) {
-                Some(b) if b == p.old => {}
+                // 値が元と同じ書き換えもあるので、オンの判定を先に行う
                 Some(b) if self.is_on(p, &b) => on += 1,
+                Some(b) if b == p.old => {}
                 _ => return State::Unsupported,
             }
         }
@@ -171,7 +173,11 @@ mod tests {
             assert_eq!(g.state(c), State::Off);
             assert!(g.set(c, true));
             assert_eq!(g.state(c), State::On);
-            for p in c.patches { assert_ne!(&buf[p.rva - lo..][..p.old.len()], p.old); }
+            for p in c.patches {
+                let same = matches!(&p.new, New::Bytes(n) if *n == p.old);
+                assert_eq!(&buf[p.rva - lo..][..p.old.len()] == p.old, same);
+            }
+            assert_ne!(buf, orig);
             // 別の MOD プロセスとして接続し直しても「オン」と判定できる
             let g = Game::open(std::process::id(), (buf.as_mut_ptr() as usize).wrapping_sub(lo)).unwrap();
             assert_eq!(g.state(c), State::On);
@@ -274,6 +280,84 @@ mod tests {
 
             assert!(g.set(spend, false) && g.set(add, false));
             assert_eq!((sp(0, 1001, 5, 0), ad(1001, 5, 10)), (0x77, 15));
+        }
+    }
+
+    fn sandbox(lo: usize, hi: usize) -> usize {
+        let m = unsafe { VirtualAllocEx(-1isize as H, std::ptr::null_mut(), hi - lo, 0x3000, 0x40) } as usize;
+        assert_ne!(m, 0);
+        m.wrapping_sub(lo)
+    }
+    unsafe fn put(base: usize, rva: usize, b: &[u8]) { std::ptr::copy_nonoverlapping(b.as_ptr(), base.wrapping_add(rva) as *mut u8, b.len()); }
+
+    /// 天候のコードを実行し、違う天候のときだけ正しい名前で上書きを呼ぶことを確かめる。
+    #[test]
+    fn weather_sets_only_when_different() {
+        use crate::cheats::{IL2CPP_STRING_NEW, SET_WEATHER};
+        let base = sandbox(0x641000, 0x51ef000);
+        let g = Game::open(std::process::id(), base).unwrap();
+        let names = ["ClearSkies", "LightCloud", "HeavyCloud", "LightWind", "LightRain", "HeavyRain", "Storm", "Fog", "Curse", "HereAndThere", "SnowStorm"];
+        let all: Vec<_> = CHEATS.iter().filter(|c| c.id.starts_with("weather_")).collect();
+        assert_eq!(all.len(), names.len());
+        unsafe {
+            put(base, IL2CPP_STRING_NEW, &[0x48, 0x89, 0xC8, 0xC3]); // return 引数
+            put(base, SET_WEATHER, &[0x48, 0x89, 0x11, 0xC3]); // *this = 名前
+            put(base, 0x51ee289, &[0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0xCB]);
+            put(base, 0x51ee291, all[0].patches[0].old);
+            put(base, 0x51ee298, &[0x48, 0x89, 0xC8, 0x48, 0x83, 0xC4, 0x30, 0x5B, 0xC3]);
+            let f: extern "system" fn(*const usize) -> usize = mem::transmute(base.wrapping_add(0x51ee289));
+            let mk = |s: &str| {
+                let mut v = vec![0u8; 0x10];
+                v.extend((s.len() as u32).to_le_bytes());
+                for u in s.encode_utf16() { v.extend(u.to_le_bytes()); }
+                v
+            };
+            for (c, n) in all.iter().zip(names) {
+                assert!(g.set(c, true));
+                for now in names.iter().copied().map(Some).chain([None]) {
+                    let cur = now.map(mk);
+                    let (mut client, mut prof, mut world, mut over) = ([0usize; 0x40], [0usize; 0x40], [0usize; 0x40], [0usize; 4]);
+                    client[0xF0 / 8] = 0x1234;
+                    assert_eq!(f(client.as_ptr()), 0x1234); // Profile なし
+                    client[0xB8 / 8] = prof.as_ptr() as usize;
+                    assert_eq!(f(client.as_ptr()), 0x1234); // World なし
+                    prof[0x30 / 8] = world.as_ptr() as usize;
+                    prof[0x190 / 8] = over.as_mut_ptr() as usize;
+                    world[0xE0 / 8] = cur.as_ref().map_or(0, |v| v.as_ptr() as usize);
+                    std::hint::black_box((&mut client, &mut prof, &mut world));
+                    assert_eq!(f(client.as_ptr()), 0x1234);
+                    let set = std::ptr::read_volatile(&over[0]);
+                    if now == Some(n) { assert_eq!(set, 0); }
+                    else { assert_eq!(std::ffi::CStr::from_ptr(set as *const _).to_str().unwrap(), n); }
+                }
+                assert!(g.set(c, false));
+            }
+        }
+    }
+
+    #[test]
+    fn speed_is_doubled() {
+        let base = sandbox(0x1674000, 0x16c9000);
+        let g = Game::open(std::process::id(), base).unwrap();
+        let c = CHEATS.iter().find(|c| c.id == "move_speed").unwrap();
+        unsafe {
+            // 地上: push rbx ; push rdi ; mov rdi,rcx ; … ; pop rdi ; pop rbx ; ret
+            put(base, 0x16744d3, &[0x53, 0x57, 0x48, 0x89, 0xCF]);
+            put(base, 0x16744d8, c.patches[0].old);
+            put(base, 0x16744e0, &[0x5F, 0x5B, 0xC3]);
+            // 水中: sub rsp,98h ; mov rax,rcx ; … ; movsd xmm1,[rsp+80h] ; movsd [rax],xmm1 ; add rsp,98h ; ret
+            put(base, 0x16c8b4a, &[0x48, 0x81, 0xEC, 0x98, 0, 0, 0, 0x48, 0x89, 0xC8]);
+            put(base, 0x16c8b54, c.patches[1].old);
+            put(base, 0x16c8b61, &[0xF2, 0x0F, 0x10, 0x8C, 0x24, 0x80, 0, 0, 0, 0xF2, 0x0F, 0x11, 0x08, 0x48, 0x81, 0xC4, 0x98, 0, 0, 0, 0xC3]);
+            for entry in [0x16744d3usize, 0x16c8b4a] {
+                let f: extern "system" fn(*mut f32) = mem::transmute(base.wrapping_add(entry));
+                for on in [false, true, false] {
+                    assert!(g.set(c, on));
+                    let mut v = [1.5f32, -2.0, 3.25, 7.0];
+                    f(v.as_mut_ptr());
+                    assert_eq!(std::hint::black_box(v), if on { [3.0, -4.0, 6.5, 7.0] } else { [1.5, -2.0, 3.25, 7.0] });
+                }
+            }
         }
     }
 }

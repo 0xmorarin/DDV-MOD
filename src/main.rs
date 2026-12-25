@@ -4,21 +4,33 @@ mod config;
 mod game;
 mod win;
 
-use cheats::CHEATS;
+use cheats::{Hold, CHEATS};
 use game::{Game, State};
-use std::{cell::RefCell, mem, ptr::{null, null_mut}, thread::sleep, time::{Duration, Instant}};
+use std::{cell::RefCell, mem, ops::Range, ptr::{null, null_mut}, thread::sleep, time::{Duration, Instant}};
 use win::*;
 
 const TITLE: &str = "DDV-MOD";
 const W: i32 = 620;
 const ROW: i32 = 30;
-const VK_V: i32 = 0x56;
-const KEYS: [(i32, u32); 4] = [(2, 0x26), (3, 0x28), (4, 0x0D), (5, 0x1B)]; // ↑ ↓ Enter Esc
+const VIS: usize = 16; // 一度に表示する行数
+const KEYS: [(i32, u32); 6] = [(2, 0x26), (3, 0x28), (4, 0x0D), (5, 0x1B), (6, 0x25), (7, 0x27)]; // ↑ ↓ Enter Esc ← →
 
 struct Ui { sel: usize, on: Vec<bool>, st: Vec<State>, msg: &'static str }
 thread_local!(static UI: RefCell<Ui> = const { RefCell::new(Ui { sel: 0, on: vec![], st: vec![], msg: "" }) });
 
-fn height() -> i32 { 60 + ROW * CHEATS.len() as i32 + 66 }
+/// メニューの行 = CHEATS の範囲。同じグループは1行にまとめる。
+fn rows() -> Vec<Range<usize>> {
+    let mut v: Vec<Range<usize>> = vec![];
+    for (i, c) in CHEATS.iter().enumerate() {
+        match v.last_mut() {
+            Some(r) if !c.group.is_empty() && CHEATS[r.start].group == c.group => r.end = i + 1,
+            _ => v.push(i..i + 1),
+        }
+    }
+    v
+}
+
+fn height() -> i32 { 60 + ROW * VIS.min(rows().len()) as i32 + 66 }
 
 unsafe fn text(d: H, x: i32, y: i32, c: u32, s: &str) {
     let v: Vec<u16> = s.encode_utf16().collect();
@@ -36,20 +48,26 @@ unsafe fn draw(d: H, u: &Ui) {
     let old = SelectObject(d, f);
     SetBkMode(d, 1);
     text(d, 20, 16, 0xFFD9A0, TITLE);
-    for (i, c) in CHEATS.iter().enumerate() {
-        let y = 56 + ROW * i as i32;
-        if i == u.sel { fill(d, RECT { l: 10, t: y - 3, r: W - 10, b: y + ROW - 5 }, 0x5A4030); }
-        text(d, 20, y, 0xF0F0F0, c.label);
-        let (s, col) = match (u.st[i], u.on[i]) {
-            (State::Unsupported, _) => ("未対応", 0x7070FF),
-            (_, true) => ("オン", 0x90F090),
-            _ => ("オフ", 0xA0A0A0),
+    let rows = rows();
+    let vis = VIS.min(rows.len());
+    let top = u.sel.saturating_sub(vis / 2).min(rows.len() - vis);
+    text(d, W - 90, 16, 0xA0A0A0, &format!("{} / {}", u.sel + 1, rows.len()));
+    for (n, r) in rows.iter().enumerate().skip(top).take(vis) {
+        let y = 56 + ROW * (n - top) as i32;
+        if n == u.sel { fill(d, RECT { l: 10, t: y - 3, r: W - 10, b: y + ROW - 5 }, 0x5A4030); }
+        let c = &CHEATS[r.start];
+        text(d, 20, y, 0xF0F0F0, if c.group.is_empty() { c.label } else { c.group });
+        let act = r.clone().find(|&i| u.on[i]);
+        let (s, col) = match act {
+            _ if r.clone().all(|i| u.st[i] == State::Unsupported) => ("未対応", 0x7070FF),
+            Some(i) => (if c.group.is_empty() { "オン" } else { CHEATS[i].label }, 0x90F090),
+            None => ("オフ", 0xA0A0A0),
         };
-        text(d, W - 90, y, col, s);
+        text(d, W - 110, y, col, s);
     }
-    let y = 62 + ROW * CHEATS.len() as i32;
+    let y = 62 + ROW * vis as i32;
     text(d, 20, y, 0x80C0FF, u.msg);
-    text(d, 20, y + 28, 0xC0C0C0, "↑↓ 選択   Enter 切り替え   Esc / Insert 閉じる");
+    text(d, 20, y + 28, 0xC0C0C0, "↑↓ 選択   ←→ / Enter 切り替え   Esc / Insert 閉じる");
     SelectObject(d, old);
     DeleteObject(f);
 }
@@ -89,21 +107,51 @@ fn wait_game() -> Result<Game, &'static str> {
     Err("5分待ちましたが、ゲームが起動しませんでした。")
 }
 
-fn hold_pressed() -> bool {
+fn pressed() -> [bool; 2] {
     unsafe {
-        if GetAsyncKeyState(VK_V) < 0 { return true; }
         let mut s = XINPUT_STATE::default();
-        XInputGetState(0, &mut s) == 0 && s.lt > 100
+        let pad = XInputGetState(0, &mut s) == 0;
+        [GetAsyncKeyState(0x56) < 0 || pad && s.lt > 100, GetAsyncKeyState(0x42) < 0 || pad && s.buttons & 0x200 != 0]
     }
+}
+fn is_held(h: Hold, p: [bool; 2]) -> bool {
+    match h { Hold::No => true, Hold::LtV => p[0], Hold::RbB => p[1] }
+}
+
+/// 行の選択を1つ進める (back なら戻す)。グループは「オフ → 各項目 → オフ」と回る。
+fn change(g: &Game, u: &mut Ui, back: bool) -> bool {
+    let r = rows()[u.sel].clone();
+    let list: Vec<usize> = r.clone().filter(|&i| u.st[i] != State::Unsupported).collect();
+    if list.is_empty() { return false; }
+    let cur = list.iter().position(|&i| u.on[i]);
+    let n = list.len() + 1;
+    let next = (cur.map_or(0, |p| p + 1) + if back { list.len() } else { 1 }) % n;
+    if let Some(p) = cur {
+        if !g.set(&CHEATS[list[p]], false) { return false; }
+        u.on[list[p]] = false;
+    }
+    if next > 0 {
+        let i = list[next - 1];
+        // 長押し型は設定だけ切り替え、run のループが書き込む
+        if CHEATS[i].hold == Hold::No && !g.set(&CHEATS[i], true) { return false; }
+        u.on[i] = true;
+    }
+    true
 }
 
 fn run(g: Game) {
     let path = config::path();
-    let on = config::load(&path);
+    let mut on = config::load(&path);
+    // 前回の MOD が残した書き換えを戻してから、対応状況を調べる
+    for c in CHEATS { if g.state(c) == State::On { g.set(c, false); } }
     let st: Vec<State> = CHEATS.iter().map(|c| g.state(c)).collect();
-    // ロード直後の状態を保存値に合わせる。長押し型は押すまで書き込まない。
+    for r in rows() {
+        // グループで有効にするのは1つだけ
+        if let Some(k) = r.clone().find(|&i| on[i]) { for i in r { on[i] = i == k; } }
+    }
+    // 保存値を反映する。長押し型は押すまで書き込まない。
     for (i, c) in CHEATS.iter().enumerate() {
-        if st[i] != State::Unsupported { g.set(c, on[i] && !c.hold); }
+        if st[i] != State::Unsupported && on[i] && c.hold == Hold::No { g.set(c, true); }
     }
     let bad = st.contains(&State::Unsupported);
     UI.with(|u| *u.borrow_mut() = Ui { sel: 0, on, st, msg: if bad { "ゲームのバージョンが未対応の項目があります (対応: 1.26.10)" } else { "" } });
@@ -116,7 +164,8 @@ fn run(g: Game) {
         let hwnd = CreateWindowExW(0x0800_00A8 | 0x0008_0000, cls.as_ptr(), w(TITLE).as_ptr(), 0x8000_0000, 0, 0, W, height(), null_mut(), null_mut(), inst, null());
         SetLayeredWindowAttributes(hwnd, 0, 235, 2);
 
-        let (mut open, mut focused, mut keys, mut held) = (false, false, false, false);
+        let (mut open, mut focused, mut keys, mut held) = (false, false, false, [false; 2]);
+        let nrows = rows().len();
         while !g.exited() {
             let mut m: MSG = mem::zeroed();
             while PeekMessageW(&mut m, null_mut(), 0, 0, 1) != 0 {
@@ -125,18 +174,12 @@ fn run(g: Game) {
                     let u = &mut *u.borrow_mut();
                     match m.w {
                         1 => open = !open,
-                        2 => u.sel = (u.sel + CHEATS.len() - 1) % CHEATS.len(),
-                        3 => u.sel = (u.sel + 1) % CHEATS.len(),
-                        4 => {
-                            let (i, c) = (u.sel, &CHEATS[u.sel]);
-                            let want = !u.on[i];
-                            // 長押し型は設定だけ切り替え、下のループが書き込む
-                            if u.st[i] == State::Unsupported || (!c.hold && !g.set(c, want)) {
-                                u.msg = "切り替えられませんでした";
-                            } else {
-                                u.on[i] = want;
-                                u.msg = if config::save(&path, &u.on).is_ok() { "" } else { "設定を保存できませんでした" };
-                            }
+                        2 => u.sel = (u.sel + nrows - 1) % nrows,
+                        3 => u.sel = (u.sel + 1) % nrows,
+                        4 | 6 | 7 => {
+                            u.msg = if !change(&g, u, m.w == 6) { "切り替えられませんでした" }
+                                else if config::save(&path, &u.on).is_err() { "設定を保存できませんでした" }
+                                else { "" };
                         }
                         5 => open = false,
                         _ => {}
@@ -166,13 +209,13 @@ fn run(g: Game) {
                 ShowWindow(hwnd, if show { 4 } else { 0 });
             }
 
-            let press = focused && hold_pressed();
+            let press = if focused { pressed() } else { [false; 2] };
             if press != held {
                 held = press;
                 UI.with(|u| {
                     let u = u.borrow();
                     for (i, c) in CHEATS.iter().enumerate() {
-                        if c.hold && u.st[i] != State::Unsupported { g.set(c, press && u.on[i]); }
+                        if c.hold != Hold::No && u.st[i] != State::Unsupported { g.set(c, is_held(c.hold, press) && u.on[i]); }
                     }
                 });
             }
@@ -211,8 +254,8 @@ fn render_menu() {
         assert!(!b.is_null());
         SelectObject(d, b);
         draw(d, &Ui {
-            sel: 1,
-            on: (0..CHEATS.len()).map(|i| i % 3 == 0).collect(),
+            sel: std::env::var("DDV_SEL").ok().and_then(|s| s.parse().ok()).unwrap_or(1),
+            on: (0..CHEATS.len()).map(|i| i % 6 == 0).collect(),
             st: (0..CHEATS.len()).map(|i| if i == 4 { State::Unsupported } else { State::Off }).collect(),
             msg: "メッセージの表示例" });
         GdiFlush();
