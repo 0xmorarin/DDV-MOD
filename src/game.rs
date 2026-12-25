@@ -389,4 +389,77 @@ mod tests {
             }
         }
     }
+
+    /// 対象の手順だけに達成判定を呼び、途中のデータが欠けていても落ちないことを確かめる。
+    #[test]
+    fn tracked_mission_advances_only_target_steps() {
+        type O = [usize; 0x20];
+        let list = |items: &[usize]| -> usize {
+            let mut arr = vec![0usize; 4];
+            arr.extend(items);
+            let mut l: O = [0; 0x20];
+            l[2] = arr.leak().as_ptr() as usize;
+            l[3] = items.len();
+            let mut r: O = [0; 0x20];
+            r[2] = Box::leak(Box::new(l)).as_ptr() as usize;
+            Box::leak(Box::new(r)).as_ptr() as usize
+        };
+        let obj = |fs: &[(usize, usize)]| -> usize {
+            let mut o: O = [0; 0x20];
+            for &(off, v) in fs { o[off / 8] = v; }
+            Box::leak(Box::new(o)).as_ptr() as usize
+        };
+        static CALLS: std::sync::Mutex<Vec<[usize; 5]>> = std::sync::Mutex::new(vec![]);
+        extern "system" fn advance(this: usize, cond: u32, slot: usize, name: usize, method: usize) -> usize {
+            CALLS.lock().unwrap().push([this, cond as usize, slot, name, method]);
+            0
+        }
+        let base = sandbox(0xc02000, 0x4d03000);
+        let g = Game::open(std::process::id(), base).unwrap();
+        let c = CHEATS.iter().find(|c| c.id == "skip_menu_steps").unwrap();
+        let ret = |rva: usize, v: usize| unsafe {
+            let mut b = vec![0x48, 0xB8];
+            b.extend(v.to_le_bytes());
+            b.push(0xC3);
+            put(base, rva, &b);
+        };
+        let objective = |status: usize, kind: usize, name: usize| obj(&[(0x28, status), (0x80, obj(&[(0x48, kind), (0x30, name)]))]);
+        let sub = |v: &[usize]| obj(&[(0x18, list(v))]);
+        let step = obj(&[(0x18, list(&[
+            sub(&[objective(1, 0xCF, 11), objective(0, 0xCF, 12), objective(3, 0x8C, 13), objective(2, 0x10, 14)]),
+            0, sub(&[]), obj(&[]),
+            sub(&[0, obj(&[(0x28, 1)]), objective(2, 0x8C, 15)]),
+        ]))]);
+        unsafe {
+            // push rbx ; sub rsp,20h ; mov rbx,rcx ; xor ecx,ecx ; call … ; add rsp,20h ; pop rbx ; ret
+            put(base, 0xc0dea0, &[0x53, 0, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCB, 0x31, 0xC9]);
+            put(base, 0xc0dea0, &[0x40, 0x53]);
+            put(base, 0xc0deab, c.patches[0].old);
+            put(base, 0xc0deb0, &[0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3]);
+            ret(0xc02ed0, 0x77);
+            let mut b = vec![0x48, 0xB8];
+            b.extend((advance as *const () as usize).to_le_bytes());
+            b.extend([0xFF, 0xE0]);
+            put(base, 0xc12ff0, &b);
+            let f: extern "system" fn(usize, usize) -> usize = mem::transmute(base.wrapping_add(0xc0dea0));
+            let (world, slot) = (obj(&[]), obj(&[]));
+            let profile = obj(&[(0x30, world)]);
+            let track = |case: usize| obj(&[(0x18, obj(&[(0x18, 5)])), (0x20, case)]);
+            let run = |on, act, p, s, st| {
+                assert!(g.set(c, on));
+                ret(0xc02e10, p);
+                ret(0x4d02ed0, s);
+                ret(0x4481090, st);
+                CALLS.lock().unwrap().clear();
+                assert_eq!(f(9, act), 0x77);
+                CALLS.lock().unwrap().clone()
+            };
+            assert_eq!(run(true, track(1), profile, slot, step), [[9, 0xD, slot, 11, 0], [9, 0xE, slot, 15, 0]]);
+            for (on, act, p, s, st) in [
+                (false, track(1), profile, slot, step), (true, 0, profile, slot, step), (true, track(2), profile, slot, step),
+                (true, obj(&[(0x20, 1)]), profile, slot, step), (true, track(1), 0, slot, step), (true, track(1), obj(&[]), slot, step),
+                (true, track(1), profile, 0, step), (true, track(1), profile, slot, 0), (true, track(1), profile, slot, obj(&[])),
+            ] { assert!(run(on, act, p, s, st).is_empty()); }
+        }
+    }
 }
