@@ -215,9 +215,9 @@ mod tests {
         assert!(find_pid("no-such-process.exe").is_none());
     }
 
-    /// 書き換え後の通貨コードを実際に実行し、ムーンストーンに影響しないことを確かめる。
+    /// 書き換え後の通貨コードを実際に実行し、オンライン専用の通貨に影響しないことを確かめる。
     #[test]
-    fn moonstones_are_untouched() {
+    fn online_currencies_are_untouched() {
         use crate::cheats::{CURRENCY_TYPEINFO, SET_CURRENCIES_RET};
         const LO: usize = 0x4c00000;
         let size = CURRENCY_TYPEINFO + 0x1000 - LO;
@@ -241,7 +241,7 @@ mod tests {
             put(0x4ce2c2c, &[0x44, 0x8B, 0xC7, 0x2B, 0xF8]);
             put(0x4ce2c31, &[0x44, 0x89, 0xC0, 0x5F, 0x5B, 0xC3]);
 
-            let ids: Vec<i32> = (0..12).map(|i| 1000 + i).collect(); // [1]=スターコイン [2]=ムーンストーン
+            let ids: Vec<i32> = (0..12).map(|i| 1000 + i).collect(); // [1]=スターコイン [2]=ムーンストーン [5]=PixelDust
             let mut class = vec![0u8; 0x100];
             class[0xB8..0xC0].copy_from_slice(&(ids.as_ptr() as usize).to_le_bytes());
             let slot = base.wrapping_add(CURRENCY_TYPEINFO) as *mut usize;
@@ -262,7 +262,7 @@ mod tests {
             class[0xE4] = 1;
             slot.write_volatile(class.as_ptr() as usize);
             for (i, &id) in ids.iter().enumerate() {
-                let native = i == 0 || i == 2;
+                let native = matches!(i, 0 | 2 | 5);
                 assert_eq!(sp(0, id, 5, 0), if native { 0x77 } else { 0 }, "spend {i}");
                 assert_eq!(ad(id, 5, 10), if native { 15 } else { MAX }, "add {i}");
             }

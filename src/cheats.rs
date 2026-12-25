@@ -48,7 +48,8 @@ pub const CURRENCY_TYPEINFO: usize = 0x99AC9D8;
 pub const SET_CURRENCIES_RET: usize = 0x4ce2ff1;
 
 /// 通貨の種類を CurrencyItem の静的フィールドと比べる共通部分。
-/// 既知のゲーム内通貨なら apply へ、ムーンストーン(+8)・未知の通貨・未初期化なら続く native へ。
+/// 既知のゲーム内通貨なら apply へ、オンライン専用の通貨 (IsOnlineOnly = ムーンストーン +8 と PixelDust +14h)・未知の通貨・未初期化なら続く native へ。
+/// ストア別のムーンストーン (HardGem_*) は未知の通貨として native になる。
 macro_rules! guard {
     ($modrm:literal, $apply:literal) => {
         B(&[
@@ -61,7 +62,7 @@ macro_rules! guard {
             0x41, 0x3B, $modrm, 0x04, 0x74, $apply + 62, // SoftCurrencyItem
             0x41, 0x3B, $modrm, 0x0C, 0x74, $apply + 56, // SocialCurrencyItem
             0x41, 0x3B, $modrm, 0x10, 0x74, $apply + 50, // TicketCurrencyItem
-            0x41, 0x3B, $modrm, 0x14, 0x74, $apply + 44, // PixelDustCurrencyItem
+            0x41, 0x3B, $modrm, 0x14, 0x74, 44, //          PixelDustCurrencyItem → native
             0x41, 0x3B, $modrm, 0x18, 0x74, $apply + 38, // DreamDustCurrencyItem
             0x41, 0x3B, $modrm, 0x1C, 0x74, $apply + 32, // WishTokenCurrencyItem
             0x41, 0x3B, $modrm, 0x20, 0x74, $apply + 26, // DustCurrencyItem
@@ -83,7 +84,7 @@ pub const CHEATS: &[Cheat] = &[
     },
     Cheat {
         id: "currency_no_decrease",
-        label: "通貨が減らない (ムーンストーンは対象外)",
+        label: "通貨が減らない (オンライン同期の通貨は対象外)",
         hold: false,
         // Meta.ProfilePlayer.SpendCurrency の入口。edx = 通貨
         patches: &[p(0x4ce31b0, &[0x48, 0x89, 0x5C, 0x24, 0x20], Cave(&[
@@ -97,7 +98,7 @@ pub const CHEATS: &[Cheat] = &[
     },
     Cheat {
         id: "currency_max",
-        label: "通貨の獲得時に最大にする (ムーンストーンは対象外)",
+        label: "通貨の獲得時に最大にする (オンライン同期の通貨は対象外)",
         hold: false,
         // Meta.ProfilePlayer.AddCurrency の上限処理。ebx = 通貨
         patches: &[p(0x4ce2c25, &[0x7E, 0x0A, 0xBF, 0xFF, 0xFF, 0xFF, 0x7F], Cave(&[
